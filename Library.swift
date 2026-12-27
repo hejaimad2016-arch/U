@@ -8,7 +8,8 @@ import UIKit
 @objc(GSCData)
 public final class GSCData: NSObject {
 
-    /// [section][item] -> ["id": folder ID or "", "name": folder name or ""]. nil if unrecognised.
+    /// [section][item] -> ["id": folder ID or "", "name": folder name or ""], plus "add" on the
+    /// New cell. nil if unrecognised.
     @objc(gscSections:)
     public static func sections(_ view: NSObject) -> [[[String: String]]]? {
         return rawSections(view)?.map { $0.map(describe) }
@@ -127,8 +128,10 @@ public final class GSCData: NSObject {
     private static func describe(_ item: Any) -> [String: String] {
         let none = ["id": "", "name": ""]
         let mirror = Mirror(reflecting: item)
-        guard mirror.displayStyle == .enum,
-              let payload = mirror.children.first, payload.label == "folderItem",
+        guard mirror.displayStyle == .enum else { return none }
+        let kind = mirror.children.first?.label ?? "\(item)"
+        if kind == "add" { return ["id": "", "name": "", "add": "1"] }  // the New cell
+        guard kind == "folderItem", let payload = mirror.children.first,
               let wrapped = content(of: payload.value, depth: 0),
               isFolder(wrapped) else { return none }
         return ["id": text(wrapped, ["_id", "id", "_folderID", "folderID"]),
