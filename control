@@ -1,0 +1,9 @@
+Package: com.sortcontrol.goodnotes
+Name: Goodnotes SortControl
+Version: 0.2.1
+Architecture: iphoneos-arm64
+Description: Drag folders into any order in Goodnotes. Drop on a folder edge to reorder, on its middle to move inside.
+Maintainer: Goodnotes SortControl
+Author: Goodnotes SortControl
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 15.0)
