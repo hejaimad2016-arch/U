@@ -356,7 +356,8 @@ static NSIndexPath *GSCItemAt(UICollectionView *view, id<UIDropSession> session)
 // A grid coming back on screen may have been laid out before a setting changed.
 - (void)didMoveToWindow {
     %orig;
-    if (self.window) [self.collectionViewLayout invalidateLayout];
+    UICollectionView *grid = (UICollectionView *)self;  // Logos types self as id here
+    if (grid.window) [grid.collectionViewLayout invalidateLayout];
 }
 
 %end
