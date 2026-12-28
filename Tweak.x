@@ -1,4 +1,4 @@
-// Manual folder order for Goodnotes. Display-only: cells keep their real index paths and only
+// Manual folder order for Goodnotes, and a hidden New button. Display-only: cells keep their real index paths and only
 // trade positions, so tap, menu, selection and drag still act on the folder you see.
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -16,12 +16,22 @@
 @interface GSCFoldersCollectionView : UICollectionView
 @end
 
-// Only the items that move: item -> position it is drawn in, and the reverse.
+// What differs from Goodnotes: items drawn somewhere else (and the reverse), and hidden items.
 @interface GSCMap : NSObject
 @property (nonatomic, strong) NSMutableDictionary<NSIndexPath *, NSIndexPath *> *slotForItem;
 @property (nonatomic, strong) NSMutableDictionary<NSIndexPath *, NSIndexPath *> *itemForSlot;
+@property (nonatomic, strong) NSMutableSet<NSIndexPath *> *hiddenItems;
+@property (nonatomic) BOOL reordered;
 @end
 @implementation GSCMap
+- (instancetype)init {
+    if ((self = [super init])) {
+        _slotForItem = [NSMutableDictionary dictionary];
+        _itemForSlot = [NSMutableDictionary dictionary];
+        _hiddenItems = [NSMutableSet set];
+    }
+    return self;
+}
 @end
 
 // The real drop coordinator, but reporting the item that is actually under the finger.
@@ -37,6 +47,7 @@
 @end
 
 static NSString *const kOrderKey = @"GSCFolderOrder";
+static NSString *const kShowNewKey = @"GSCShowNewButton";  // New stays hidden unless this is on
 static Class gGridClass;
 static NSString *gDraggedID;
 static UIView *gLine;
@@ -49,6 +60,10 @@ static Class GSCDataClass(void) { return NSClassFromString(@"GSCData"); }
 
 static NSArray<NSString *> *GSCSavedOrder(void) {
     return [NSUserDefaults.standardUserDefaults stringArrayForKey:kOrderKey] ?: @[];
+}
+
+static BOOL GSCHidesNew(void) {
+    return ![NSUserDefaults.standardUserDefaults boolForKey:kShowNewKey];
 }
 
 #pragma mark - What is on screen
@@ -96,28 +111,42 @@ static void GSCRebuildMap(UICollectionViewLayout *layout) {
     UICollectionView *view = layout.collectionView;
     objc_setAssociatedObject(view, &kSectionsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSArray<NSString *> *order = GSCSavedOrder();
-    NSArray *sections = order.count ? GSCSections(view) : nil;
-    GSCMap *map = nil;
+    BOOL hideNew = GSCHidesNew();
+    NSArray *sections = (order.count || hideNew) ? GSCSections(view) : nil;
+    GSCMap *map = [GSCMap new];
     for (NSUInteger s = 0; s < sections.count; s++) {
-        NSArray<NSNumber *> *slots = [GSCDataClass() gscSlots:[sections[s] valueForKey:@"id"] order:order];
-        for (NSUInteger i = 0; i < slots.count; i++) {
-            if (slots[i].unsignedIntegerValue == i) continue;
-            if (!map) {
-                map = [GSCMap new];
-                map.slotForItem = [NSMutableDictionary dictionary];
-                map.itemForSlot = [NSMutableDictionary dictionary];
-            }
+        NSArray<NSDictionary *> *items = sections[s];
+        NSArray<NSNumber *> *slots = [GSCDataClass() gscSlots:[items valueForKey:@"id"] order:order];
+        if (slots) map.reordered = YES;
+        NSMutableArray<NSNumber *> *drawn = [NSMutableArray arrayWithCapacity:items.count];  // position -> item
+        for (NSUInteger i = 0; i < items.count; i++) [drawn addObject:@(i)];
+        for (NSUInteger i = 0; i < slots.count; i++) drawn[slots[i].unsignedIntegerValue] = @(i);
+        // The hidden New item goes last, so everything after it moves up.
+        for (NSUInteger i = 0; hideNew && i < items.count; i++) {
+            if (!items[i][@"add"]) continue;
+            [drawn removeObject:@(i)];
+            [drawn addObject:@(i)];
+            [map.hiddenItems addObject:[NSIndexPath indexPathForItem:(NSInteger)i inSection:(NSInteger)s]];
+        }
+        for (NSUInteger position = 0; position < drawn.count; position++) {
+            NSUInteger i = drawn[position].unsignedIntegerValue;
+            if (i == position) continue;
             NSIndexPath *item = [NSIndexPath indexPathForItem:(NSInteger)i inSection:(NSInteger)s];
-            NSIndexPath *slot = [NSIndexPath indexPathForItem:slots[i].integerValue inSection:(NSInteger)s];
+            NSIndexPath *slot = [NSIndexPath indexPathForItem:(NSInteger)position inSection:(NSInteger)s];
             map.slotForItem[item] = slot;
             map.itemForSlot[slot] = item;
         }
     }
+    if (!map.slotForItem.count && !map.hiddenItems.count) map = nil;
     objc_setAssociatedObject(layout, &kMapKey, map, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+static GSCMap *GSCMapFor(UICollectionView *view) {
+    return objc_getAssociatedObject(view.collectionViewLayout, &kMapKey);
+}
+
 static BOOL GSCHasCustomOrder(UICollectionView *view) {
-    return objc_getAssociatedObject(view.collectionViewLayout, &kMapKey) != nil;
+    return GSCMapFor(view).reordered;
 }
 
 static void GSCRefresh(UICollectionView *view) {
@@ -183,6 +212,12 @@ static void GSCSaveMove(UICollectionView *view, NSIndexPath *target, BOOL after)
     }
 }
 
+// The visible item under the finger, for Goodnotes' own drop handling.
+static NSIndexPath *GSCItemAt(UICollectionView *view, id<UIDropSession> session) {
+    NSIndexPath *path = [view indexPathForItemAtPoint:[session locationInView:view]];
+    return (path && [GSCMapFor(view).hiddenItems containsObject:path]) ? nil : path;
+}
+
 #pragma mark - Goodnotes hooks
 
 %group GSCApp
@@ -205,14 +240,14 @@ static void GSCSaveMove(UICollectionView *view, NSIndexPath *target, BOOL after)
     gInRectQuery = NO;
     NSMutableArray *result = [NSMutableArray arrayWithCapacity:original.count];
     for (UICollectionViewLayoutAttributes *attributes in original) {
-        NSIndexPath *item = attributes.representedElementCategory == UICollectionElementCategoryCell
-            ? map.itemForSlot[attributes.indexPath] : nil;
-        if (!item) {
+        if (attributes.representedElementCategory != UICollectionElementCategoryCell) {
             [result addObject:attributes];
             continue;
         }
+        NSIndexPath *item = map.itemForSlot[attributes.indexPath] ?: attributes.indexPath;
         UICollectionViewLayoutAttributes *moved = [attributes copy];
         moved.indexPath = item;
+        if ([map.hiddenItems containsObject:item]) moved.hidden = YES;
         [result addObject:moved];
     }
     return result;
@@ -221,9 +256,12 @@ static void GSCSaveMove(UICollectionView *view, NSIndexPath *target, BOOL after)
 - (UICollectionViewLayoutAttributes *)layoutAttributesForItemAtIndexPath:(NSIndexPath *)indexPath {
     GSCMap *map = gInRectQuery ? nil : objc_getAssociatedObject(self, &kMapKey);
     NSIndexPath *slot = map.slotForItem[indexPath];
-    UICollectionViewLayoutAttributes *attributes = slot ? [%orig(slot) copy] : nil;
+    BOOL hide = [map.hiddenItems containsObject:indexPath];
+    if (!slot && !hide) return %orig;
+    UICollectionViewLayoutAttributes *attributes = [%orig(slot ?: indexPath) copy];
     if (!attributes) return %orig;
     attributes.indexPath = indexPath;
+    if (hide) attributes.hidden = YES;
     return attributes;
 }
 
@@ -261,7 +299,7 @@ static void GSCSaveMove(UICollectionView *view, NSIndexPath *target, BOOL after)
                                                                     intent:UICollectionViewDropIntentUnspecified];
     }
     [gLine removeFromSuperview];
-    if (GSCHasCustomOrder(view)) indexPath = [view indexPathForItemAtPoint:[session locationInView:view]];
+    if (GSCMapFor(view)) indexPath = GSCItemAt(view, session);
     return %orig(view, session, indexPath);
 }
 
@@ -279,11 +317,10 @@ static void GSCSaveMove(UICollectionView *view, NSIndexPath *target, BOOL after)
         if (home && item) [coordinator dropItem:item toItemAtIndexPath:home];
         return;
     }
-    if (GSCHasCustomOrder(view)) {
+    if (GSCMapFor(view)) {
         GSCDropCoordinator *proxy = [GSCDropCoordinator new];
         proxy.target = coordinator;
-        proxy.destinationIndexPath =
-            [view indexPathForItemAtPoint:[coordinator.session locationInView:view]];
+        proxy.destinationIndexPath = GSCItemAt(view, coordinator.session);
         coordinator = (id<UICollectionViewDropCoordinator>)proxy;
     }
     %orig(view, coordinator);
@@ -316,6 +353,13 @@ static void GSCSaveMove(UICollectionView *view, NSIndexPath *target, BOOL after)
     return %orig;
 }
 
+// A grid coming back on screen may have been laid out before a setting changed.
+- (void)didMoveToWindow {
+    %orig;
+    UICollectionView *grid = (UICollectionView *)self;  // Logos types self as id here
+    if (grid.window) [grid.collectionViewLayout invalidateLayout];
+}
+
 %end
 
 %end  // GSCApp
@@ -329,6 +373,15 @@ static UICollectionView *GSCFindGrid(UIView *view) {
         if (grid) return grid;
     }
     return nil;
+}
+
+static void GSCReloadGrids(UIView *view) {
+    if (gGridClass && [view isKindOfClass:gGridClass]) {
+        UICollectionView *grid = (UICollectionView *)view;
+        [grid.collectionViewLayout invalidateLayout];
+        [grid reloadData];
+    }
+    for (UIView *sub in view.subviews) GSCReloadGrids(sub);
 }
 
 // Which classes Goodnotes really uses, and how many folders the reader finds on this grid.
@@ -359,10 +412,11 @@ static NSString *GSCState(UICollectionView *grid) {
 static void GSCExport(UIViewController *top, UICollectionView *grid) {
     NSDictionary *info = NSBundle.mainBundle.infoDictionary;
     NSString *report = [NSString stringWithFormat:
-        @"Goodnotes SortControl 0.2.1\nGoodnotes %@, iPadOS %@\nhooks %d, grid %d, custom order drawn %d\n"
+        @"Goodnotes SortControl 0.2.2\nGoodnotes %@, iPadOS %@\nhooks %d, grid %d, custom order drawn %d, hide New %d (cells hidden %lu)\n"
         @"runs: layout %lu, drag %lu (folder %lu), hover %lu (edge %lu), drop %lu (saved %lu)\n%@saved: %@\n%@",
         info[@"CFBundleShortVersionString"], UIDevice.currentDevice.systemVersion, gGridClass != nil,
-        grid != nil, grid ? GSCHasCustomOrder(grid) : NO,
+        grid != nil, grid ? GSCHasCustomOrder(grid) : NO, GSCHidesNew(),
+        (unsigned long)(grid ? GSCMapFor(grid).hiddenItems.count : 0),
         (unsigned long)gLayouts, (unsigned long)gDrags, (unsigned long)gFolderDrags, (unsigned long)gHovers,
         (unsigned long)gEdgeHovers, (unsigned long)gDrops, (unsigned long)gSaves,
         grid ? GSCState(grid) : @"", [GSCSavedOrder() componentsJoinedByString:@","],
@@ -419,6 +473,13 @@ static void GSCExport(UIViewController *top, UICollectionView *grid) {
                                            handler:^(UIAlertAction *action) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:kOrderKey];
         if (grid) GSCRefresh(grid);
+    }]];
+    BOOL hidesNew = GSCHidesNew();
+    NSString *newTitle = hidesNew ? @"Show New button" : @"Hide New button";
+    [menu addAction:[UIAlertAction actionWithTitle:newTitle style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+        [NSUserDefaults.standardUserDefaults setBool:hidesNew forKey:kShowNewKey];
+        GSCReloadGrids(window);
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Export diagnostics" style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) { GSCExport(top, grid); }]];
